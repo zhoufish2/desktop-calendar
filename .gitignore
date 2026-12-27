@@ -1,0 +1,9 @@
+state.json
+*.ics
+*.exe
+*.spec
+build/
+dist/
+__pycache__/
+*.pyc
+.venv/
