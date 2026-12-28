@@ -200,6 +200,7 @@ def test_state_and_gui_smoke() -> None:
         assert clamped == (gui.min_w, gui.min_h), clamped
         resized = gui.resize_expanded(520, 680)
         assert resized == (520, 680), resized
+        assert gui.set_sync_interval(0) == 0
         gui.quit_app()
 
         gui_reloaded = widget_app.CheckinWidgetApp(
@@ -208,6 +209,21 @@ def test_state_and_gui_smoke() -> None:
             headless_test=True,
         )
         assert (gui_reloaded.exp_w, gui_reloaded.exp_h) == (520, 680)
+        assert gui_reloaded.sync_interval_min == 0
+        assert gui_reloaded.set_sync_interval(30) == 30
+        assert cs.load_state(state_path)["ui"]["sync_interval_min"] == 30
+
+        # Ensure SourcesDialog renders 刷新频率 buttons within dialog bounds (never clipped)
+        gui_reloaded.open_sources_dialog()
+        dlg = gui_reloaded._sources_dialog
+        assert dlg is not None
+        dlg.update_idletasks()
+        manual_btn = dlg._interval_btns[0]
+        btn_bottom = manual_btn.winfo_rooty() - dlg.winfo_rooty() + manual_btn.winfo_height()
+        dlg_h = dlg.winfo_height()
+        assert btn_bottom <= dlg_h, f"刷新频率 row clipped: {btn_bottom} > {dlg_h}"
+        dlg._close()
+
         gui_reloaded.quit_app()
 
 

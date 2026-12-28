@@ -38,7 +38,15 @@ WEEKDAYS_ZH = ["周一", "周二", "周三", "周四", "周五", "周六", "周�
 EXPANDED_W, EXPANDED_H = 344, 476
 PILL_W, PILL_H = 192, 44
 
-AUTO_SYNC_MS = 600_000  # 10 min
+SYNC_INTERVAL_OPTIONS: list[tuple[int, str]] = [
+    (0, "仅手动"),
+    (5, "5分钟"),
+    (10, "10分钟"),
+    (30, "30分钟"),
+    (60, "60分钟"),
+]
+VALID_SYNC_INTERVALS = {mins for mins, _label in SYNC_INTERVAL_OPTIONS}
+AUTO_SYNC_MS = 600_000  # 10 min default
 ROLLOVER_MS = 60_000  # 1 min
 
 
@@ -155,10 +163,10 @@ class SourcesDialog(tk.Toplevel):
         self.configure(bg=BG)
         self.attributes("-topmost", True)
         self.resizable(True, True)
-        self.minsize(app.px(380), app.px(360))
+        self.minsize(app.px(400), app.px(460))
         self.transient(app.root)
 
-        w, h = app.px(456), app.px(440)
+        w, h = app.px(470), app.px(540)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         rx = app.root.winfo_x()
         ry = app.root.winfo_y()
@@ -174,7 +182,7 @@ class SourcesDialog(tk.Toplevel):
 
     def _build_ui(self) -> None:
         header = tk.Frame(self, bg=BG)
-        header.pack(fill="x", padx=16, pady=(14, 8))
+        header.pack(side="top", fill="x", padx=16, pady=(14, 8))
         tk.Label(
             header,
             text="日历源设置 (.ics 链接 / 本地文件)",
@@ -183,16 +191,81 @@ class SourcesDialog(tk.Toplevel):
             font=(FONT, 11, "bold"),
         ).pack(side="left")
 
-        list_wrap = tk.Frame(self, bg=BG)
-        list_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 10))
-        self.sources_scroll = ScrollableFrame(list_wrap, bg=BG, bar_width=self.app.px(6))
-        self.sources_scroll.pack(fill="both", expand=True)
+        # Pack fixed bottom sections BEFORE the expanding scroll list so they are never clipped.
+        footer = tk.Frame(self, bg=BG)
+        footer.pack(side="bottom", fill="x", padx=16, pady=(0, 12))
+        tk.Label(
+            footer,
+            text="支持 https:// / webcal:// 链接或本地 .ics 文件",
+            bg=BG,
+            fg=MUTED,
+            font=(FONT, 8),
+        ).pack(side="left")
+        tk.Button(
+            footer,
+            text="完成",
+            command=self._close,
+            bg=SURFACE,
+            fg=TEXT,
+            activebackground=HOVER,
+            activeforeground=TEXT,
+            relief="flat",
+            font=(FONT, 9),
+            padx=14,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="right")
 
-        sep = tk.Frame(self, bg=BORDER, height=1)
-        sep.pack(fill="x", padx=16, pady=(0, 10))
+        sys_card = tk.Frame(self, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        sys_card.pack(side="bottom", fill="x", padx=16, pady=(0, 10))
+        self.autostart_btn = tk.Button(
+            sys_card,
+            text="",
+            command=self._toggle_autostart,
+            bg=SURFACE,
+            fg=TEXT,
+            activebackground=HOVER,
+            activeforeground=TEXT,
+            relief="flat",
+            bd=0,
+            font=(FONT, 9),
+            anchor="w",
+            padx=12,
+            pady=7,
+            cursor="hand2",
+        )
+        self.autostart_btn.pack(fill="x")
+        self._refresh_autostart_btn()
+
+        tk.Frame(sys_card, bg=BORDER, height=1).pack(fill="x", padx=12)
+        interval_row = tk.Frame(sys_card, bg=SURFACE)
+        interval_row.pack(fill="x", padx=12, pady=8)
+        tk.Label(
+            interval_row,
+            text="刷新频率",
+            bg=SURFACE,
+            fg=MUTED,
+            font=(FONT, 9),
+        ).pack(side="left", padx=(0, 8))
+        self._interval_btns: dict[int, tk.Button] = {}
+        for mins, label in SYNC_INTERVAL_OPTIONS:
+            btn = tk.Button(
+                interval_row,
+                text=label,
+                command=lambda m=mins: self._select_sync_interval(m),
+                relief="flat",
+                bd=0,
+                font=(FONT, 8),
+                padx=6,
+                pady=3,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 4))
+            self._interval_btns[mins] = btn
+        self._refresh_interval_btns()
 
         form = tk.Frame(self, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        form.pack(fill="x", padx=16, pady=(0, 12))
+        form.pack(side="bottom", fill="x", padx=16, pady=(0, 10))
 
         tk.Label(
             form,
@@ -268,50 +341,14 @@ class SourcesDialog(tk.Toplevel):
             cursor="hand2",
         ).pack(side="right")
 
-        sys_card = tk.Frame(self, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        sys_card.pack(fill="x", padx=16, pady=(0, 10))
-        self.autostart_btn = tk.Button(
-            sys_card,
-            text="",
-            command=self._toggle_autostart,
-            bg=SURFACE,
-            fg=TEXT,
-            activebackground=HOVER,
-            activeforeground=TEXT,
-            relief="flat",
-            bd=0,
-            font=(FONT, 9),
-            anchor="w",
-            padx=12,
-            pady=7,
-            cursor="hand2",
-        )
-        self.autostart_btn.pack(fill="x")
-        self._refresh_autostart_btn()
+        sep = tk.Frame(self, bg=BORDER, height=1)
+        sep.pack(side="bottom", fill="x", padx=16, pady=(0, 10))
 
-        footer = tk.Frame(self, bg=BG)
-        footer.pack(fill="x", padx=16, pady=(0, 14))
-        tk.Label(
-            footer,
-            text="支持 https:// / webcal:// 链接或本地 .ics 文件",
-            bg=BG,
-            fg=MUTED,
-            font=(FONT, 8),
-        ).pack(side="left")
-        tk.Button(
-            footer,
-            text="完成",
-            command=self._close,
-            bg=SURFACE,
-            fg=TEXT,
-            activebackground=HOVER,
-            activeforeground=TEXT,
-            relief="flat",
-            font=(FONT, 9),
-            padx=14,
-            pady=3,
-            cursor="hand2",
-        ).pack(side="right")
+        list_wrap = tk.Frame(self, bg=BG)
+        list_wrap.pack(side="top", fill="both", expand=True, padx=16, pady=(0, 10))
+        self.sources_scroll = ScrollableFrame(list_wrap, bg=BG, bar_width=self.app.px(6))
+        self.sources_scroll.canvas.configure(height=self.app.px(130))
+        self.sources_scroll.pack(fill="both", expand=True)
 
     def _render_sources(self) -> None:
         inner = self.sources_scroll.inner
@@ -455,6 +492,24 @@ class SourcesDialog(tk.Toplevel):
         self.app.toggle_autostart()
         self._refresh_autostart_btn()
 
+    def _refresh_interval_btns(self) -> None:
+        if not hasattr(self, "_interval_btns"):
+            return
+        cur = self.app.sync_interval_min
+        for mins, btn in self._interval_btns.items():
+            active = mins == cur
+            btn.configure(
+                bg=ACCENT_SOFT if active else BG,
+                fg=ACCENT if active else MUTED,
+                activebackground=ACCENT_SOFT,
+                activeforeground=ACCENT,
+                font=(FONT, 8, "bold") if active else (FONT, 8),
+            )
+
+    def _select_sync_interval(self, minutes: int) -> None:
+        self.app.set_sync_interval(minutes)
+        self._refresh_interval_btns()
+
     def _close(self) -> None:
         self.app._sources_dialog = None
         self.destroy()
@@ -490,6 +545,14 @@ class CheckinWidgetApp:
         self._win_start_y = 0
         self._dragging = False
         self._timers: list[str] = []
+        self._auto_sync_timer: str | None = None
+
+        raw_interval = self.state["ui"].get("sync_interval_min", 10)
+        try:
+            interval_int = int(raw_interval)
+        except (TypeError, ValueError):
+            interval_int = 10
+        self.sync_interval_min = interval_int if interval_int in VALID_SYNC_INTERVALS else 10
 
         if not headless_test:
             _enable_dpi_awareness()
@@ -1479,13 +1542,35 @@ class CheckinWidgetApp:
             cw.bind("<Enter>", on_enter)
             cw.bind("<Leave>", on_leave)
 
+    def set_sync_interval(self, minutes: int) -> int:
+        val = int(minutes) if minutes in VALID_SYNC_INTERVALS else 10
+        self.sync_interval_min = val
+        self.state["ui"]["sync_interval_min"] = val
+        cs.save_state(self.state, self.state_path)
+        self._reschedule_auto_sync()
+        return self.sync_interval_min
+
+    def _reschedule_auto_sync(self) -> None:
+        if self._auto_sync_timer is not None:
+            try:
+                self.root.after_cancel(self._auto_sync_timer)
+            except Exception:
+                pass
+            self._auto_sync_timer = None
+        if not self.headless_test and self.sync_interval_min > 0:
+            self._auto_sync_timer = self.root.after(
+                self.sync_interval_min * 60_000, self._on_auto_sync
+            )
+
     def _schedule_timers(self) -> None:
-        self._timers.append(self.root.after(AUTO_SYNC_MS, self._on_auto_sync))
+        self._reschedule_auto_sync()
         self._timers.append(self.root.after(ROLLOVER_MS, self._on_rollover_check))
 
     def _on_auto_sync(self) -> None:
-        self.sync_now(background=True)
-        self._timers.append(self.root.after(AUTO_SYNC_MS, self._on_auto_sync))
+        self._auto_sync_timer = None
+        if self.sync_interval_min > 0:
+            self.sync_now(background=True)
+            self._reschedule_auto_sync()
 
     def _on_rollover_check(self) -> None:
         today = date.today()
@@ -1568,6 +1653,12 @@ class CheckinWidgetApp:
         return new_state
 
     def quit_app(self) -> None:
+        if self._auto_sync_timer is not None:
+            try:
+                self.root.after_cancel(self._auto_sync_timer)
+            except Exception:
+                pass
+            self._auto_sync_timer = None
         for tid in self._timers:
             try:
                 self.root.after_cancel(tid)

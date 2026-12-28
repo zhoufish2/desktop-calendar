@@ -34,6 +34,7 @@ DEFAULT_STATE: dict[str, Any] = {
         "opacity": 0.94,
         "topmost": True,
         "collapsed": False,
+        "sync_interval_min": 10,
     },
 }
 
