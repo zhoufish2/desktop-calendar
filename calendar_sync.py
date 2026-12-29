@@ -19,6 +19,8 @@ APP_DIR = (
     else os.path.dirname(os.path.abspath(__file__))
 )
 DEFAULT_STATE_PATH = os.path.join(APP_DIR, "state.json")
+DEFAULT_CACHE_PATH = os.path.join(APP_DIR, "ics_cache.json")
+CACHE_LOOKAHEAD_DAYS = 3
 DEMO_ICS_PATH = os.path.join(APP_DIR, "demo_today.ics")
 MAX_ICS_BYTES = 10 * 1024 * 1024  # 10 MB
 
@@ -203,6 +205,183 @@ def fetch_ics_bytes(location: str, base_dir: str = APP_DIR, timeout: int = 10) -
     return raw.lstrip(b"\xef\xbb\xbf")
 
 
+def load_cache(path: str = DEFAULT_CACHE_PATH) -> dict[str, Any]:
+    """Load cached multi-day .ics events; fall back to empty cache if missing or corrupt."""
+    if not os.path.exists(path):
+        return {"sources": {}}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict) and isinstance(raw.get("sources"), dict):
+            return raw
+    except Exception:
+        pass
+    return {"sources": {}}
+
+
+def save_cache(cache: dict[str, Any], path: str = DEFAULT_CACHE_PATH) -> None:
+    """Atomically persist the multi-day .ics cache via temp file + os.replace."""
+    target = os.path.abspath(path)
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cache_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _normalize_cached_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deep-copy cached items and restore sort_key tuples after JSON deserialization."""
+    out: list[dict[str, Any]] = []
+    for raw in raw_items:
+        if not isinstance(raw, dict) or not raw.get("key"):
+            continue
+        item = copy.deepcopy(raw)
+        sk = item.get("sort_key")
+        item["sort_key"] = tuple(sk) if isinstance(sk, (list, tuple)) else (1, "00:00", "")
+        out.append(item)
+    return out
+
+
+def parse_events_for_dates(
+    ics_bytes: bytes,
+    source_id: str,
+    source_name: str,
+    dates: list[date],
+) -> dict[str, list[dict[str, Any]]]:
+    """Parse RFC 5545 .ics bytes once and extract normalized events for each requested date."""
+    if not dates:
+        return {}
+    raw = ics_bytes.lstrip(b"\xef\xbb\xbf")
+    cal = icalendar.Calendar.from_ical(raw)
+    recurring = recurring_ical_events.of(cal)
+    local_tz = datetime.now().astimezone().tzinfo
+
+    result: dict[str, list[dict[str, Any]]] = {}
+    for target_date in dates:
+        day_start_local = datetime.combine(target_date, time(0, 0, 0), tzinfo=local_tz)
+        day_end_local = datetime.combine(target_date, time(23, 59, 59), tzinfo=local_tz)
+        # Query slightly padded bounds so timezone shifts and exclusive midnight ends are caught cleanly
+        events = recurring.between(
+            day_start_local - timedelta(days=1),
+            day_end_local + timedelta(days=1),
+        )
+
+        items: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+
+        for component in events:
+            if component.name != "VEVENT":
+                continue
+            status = str(component.get("STATUS", "")).strip().upper()
+            if status == "CANCELLED":
+                continue
+
+            dtstart_prop = component.get("DTSTART")
+            if dtstart_prop is None:
+                continue
+            dtstart_val = dtstart_prop.dt
+            dtend_prop = component.get("DTEND")
+            dtend_val = dtend_prop.dt if dtend_prop is not None else None
+            duration_prop = component.get("DURATION")
+            duration_val = duration_prop.dt if duration_prop is not None else None
+
+            summary = str(component.get("SUMMARY", "未命名日程")).strip() or "未命名日程"
+            uid = str(component.get("UID", summary)).strip()
+
+            # Check datetime BEFORE date because datetime is a subclass of date in Python.
+            if isinstance(dtstart_val, datetime):
+                start_local = (
+                    dtstart_val.replace(tzinfo=local_tz)
+                    if dtstart_val.tzinfo is None
+                    else dtstart_val.astimezone(local_tz)
+                )
+                if isinstance(dtend_val, datetime):
+                    end_local = (
+                        dtend_val.replace(tzinfo=local_tz)
+                        if dtend_val.tzinfo is None
+                        else dtend_val.astimezone(local_tz)
+                    )
+                elif duration_val is not None:
+                    end_local = start_local + duration_val
+                else:
+                    end_local = None
+
+                if end_local is not None:
+                    # Exclude events ending exactly at or before today's midnight start
+                    if end_local <= day_start_local or start_local > day_end_local:
+                        continue
+                    if end_local > start_local:
+                        if start_local.date() == target_date and end_local.date() == target_date:
+                            time_label = f"{start_local.strftime('%H:%M')}-{end_local.strftime('%H:%M')}"
+                        elif start_local.date() < target_date < end_local.date():
+                            time_label = "全天"
+                        else:
+                            time_label = f"{start_local.strftime('%H:%M')}-{end_local.strftime('%H:%M')}"
+                    else:
+                        time_label = start_local.strftime("%H:%M")
+                else:
+                    if start_local.date() != target_date:
+                        continue
+                    time_label = start_local.strftime("%H:%M")
+
+                start_hm = start_local.strftime("%H:%M")
+                start_token = start_local.strftime("%Y%m%dT%H%M")
+                sort_key = (1, start_hm, summary.lower())
+                is_all_day = time_label == "全天"
+            elif isinstance(dtstart_val, date):
+                if dtend_val is not None and isinstance(dtend_val, date) and not isinstance(dtend_val, datetime):
+                    end_date = dtend_val
+                elif duration_val is not None:
+                    end_date = dtstart_val + duration_val
+                else:
+                    end_date = dtstart_val + timedelta(days=1)
+
+                if not (dtstart_val <= target_date < end_date):
+                    continue
+
+                time_label = "全天"
+                start_token = dtstart_val.strftime("%Y%m%d")
+                sort_key = (0, "00:00", summary.lower())
+                is_all_day = True
+            else:
+                continue
+
+            item_key = f"ics:{source_id}:{uid}:{start_token}"
+            if item_key in seen_keys:
+                continue
+            seen_keys.add(item_key)
+
+            items.append(
+                {
+                    "key": item_key,
+                    "kind": "ics",
+                    "task_id": None,
+                    "source_id": source_id,
+                    "source_name": source_name,
+                    "title": summary,
+                    "time_label": time_label,
+                    "is_all_day": is_all_day,
+                    "is_daily": False,
+                    "sort_key": sort_key,
+                }
+            )
+
+        items.sort(key=lambda x: x["sort_key"])
+        result[target_date.isoformat()] = items
+    return result
+
+
 def parse_events_for_date(
     ics_bytes: bytes,
     source_id: str,
@@ -210,148 +389,100 @@ def parse_events_for_date(
     target_date: date,
 ) -> list[dict[str, Any]]:
     """Parse RFC 5545 .ics bytes and return normalized events occurring on target_date."""
-    raw = ics_bytes.lstrip(b"\xef\xbb\xbf")
-    cal = icalendar.Calendar.from_ical(raw)
-
-    local_tz = datetime.now().astimezone().tzinfo
-    day_start_local = datetime.combine(target_date, time(0, 0, 0), tzinfo=local_tz)
-    day_end_local = datetime.combine(target_date, time(23, 59, 59), tzinfo=local_tz)
-
-    # Query slightly padded bounds so timezone shifts and exclusive midnight ends are caught cleanly
-    events = recurring_ical_events.of(cal).between(
-        day_start_local - timedelta(days=1),
-        day_end_local + timedelta(days=1),
-    )
-
-    items: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-
-    for component in events:
-        if component.name != "VEVENT":
-            continue
-        status = str(component.get("STATUS", "")).strip().upper()
-        if status == "CANCELLED":
-            continue
-
-        dtstart_prop = component.get("DTSTART")
-        if dtstart_prop is None:
-            continue
-        dtstart_val = dtstart_prop.dt
-        dtend_prop = component.get("DTEND")
-        dtend_val = dtend_prop.dt if dtend_prop is not None else None
-        duration_prop = component.get("DURATION")
-        duration_val = duration_prop.dt if duration_prop is not None else None
-
-        summary = str(component.get("SUMMARY", "未命名日程")).strip() or "未命名日程"
-        uid = str(component.get("UID", summary)).strip()
-
-        # Check datetime BEFORE date because datetime is a subclass of date in Python.
-        if isinstance(dtstart_val, datetime):
-            start_local = (
-                dtstart_val.replace(tzinfo=local_tz)
-                if dtstart_val.tzinfo is None
-                else dtstart_val.astimezone(local_tz)
-            )
-            if isinstance(dtend_val, datetime):
-                end_local = (
-                    dtend_val.replace(tzinfo=local_tz)
-                    if dtend_val.tzinfo is None
-                    else dtend_val.astimezone(local_tz)
-                )
-            elif duration_val is not None:
-                end_local = start_local + duration_val
-            else:
-                end_local = None
-
-            if end_local is not None:
-                # Exclude events ending exactly at or before today's midnight start
-                if end_local <= day_start_local or start_local > day_end_local:
-                    continue
-                if end_local > start_local:
-                    if start_local.date() == target_date and end_local.date() == target_date:
-                        time_label = f"{start_local.strftime('%H:%M')}-{end_local.strftime('%H:%M')}"
-                    elif start_local.date() < target_date < end_local.date():
-                        time_label = "全天"
-                    else:
-                        time_label = f"{start_local.strftime('%H:%M')}-{end_local.strftime('%H:%M')}"
-                else:
-                    time_label = start_local.strftime("%H:%M")
-            else:
-                if start_local.date() != target_date:
-                    continue
-                time_label = start_local.strftime("%H:%M")
-
-            start_hm = start_local.strftime("%H:%M")
-            start_token = start_local.strftime("%Y%m%dT%H%M")
-            sort_key = (1, start_hm, summary.lower())
-            is_all_day = time_label == "全天"
-        elif isinstance(dtstart_val, date):
-            if dtend_val is not None and isinstance(dtend_val, date) and not isinstance(dtend_val, datetime):
-                end_date = dtend_val
-            elif duration_val is not None:
-                end_date = dtstart_val + duration_val
-            else:
-                end_date = dtstart_val + timedelta(days=1)
-
-            if not (dtstart_val <= target_date < end_date):
-                continue
-
-            time_label = "全天"
-            start_token = dtstart_val.strftime("%Y%m%d")
-            sort_key = (0, "00:00", summary.lower())
-            is_all_day = True
-        else:
-            continue
-
-        item_key = f"ics:{source_id}:{uid}:{start_token}"
-        if item_key in seen_keys:
-            continue
-        seen_keys.add(item_key)
-
-        items.append(
-            {
-                "key": item_key,
-                "kind": "ics",
-                "task_id": None,
-                "source_id": source_id,
-                "source_name": source_name,
-                "title": summary,
-                "time_label": time_label,
-                "is_all_day": is_all_day,
-                "is_daily": False,
-                "sort_key": sort_key,
-            }
-        )
-
-    items.sort(key=lambda x: x["sort_key"])
-    return items
+    return parse_events_for_dates(ics_bytes, source_id, source_name, [target_date])[target_date.isoformat()]
 
 
-def sync_today_items(
+def sync_items_with_meta(
     state: dict[str, Any],
     target_date: date | None = None,
     base_dir: str = APP_DIR,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Aggregate enabled .ics calendar events and custom tasks for target_date."""
+    *,
+    cache_path: str | None = None,
+    force_refresh: bool = True,
+    lookahead_days: int = CACHE_LOOKAHEAD_DAYS,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Aggregate enabled .ics events (with optional 4-day offline cache) and custom tasks."""
     d = target_date or date.today()
     date_str = d.isoformat()
+    today = date.today()
+    window_dates = [today + timedelta(days=i) for i in range(max(0, lookahead_days) + 1)]
+    window_strs = {wd.isoformat() for wd in window_dates}
     day_checkins: dict[str, str] = state.get("checkins", {}).get(date_str, {})
+
+    cache: dict[str, Any] = load_cache(cache_path) if cache_path else {"sources": {}}
+    cache_sources = cache.setdefault("sources", {})
+    cache_dirty = False
+
+    meta: dict[str, Any] = {
+        "from_cache": False,
+        "offline_fallback": False,
+        "cached_at": None,
+    }
 
     items: list[dict[str, Any]] = []
     errors: list[str] = []
+    enabled_ids: set[str] = set()
+    all_source_ids = {str(s.get("id", "")) for s in state.get("sources", []) if s.get("id")}
 
     for src in state.get("sources", []):
         if not src.get("enabled", True):
             continue
         source_id = str(src.get("id", ""))
+        enabled_ids.add(source_id)
         source_name = str(src.get("name") or src.get("location") or "日历")
         location = str(src.get("location", ""))
+        cached_entry = cache_sources.get(source_id) if isinstance(cache_sources.get(source_id), dict) else None
+        cache_matches = (
+            cache_path is not None
+            and cached_entry is not None
+            and cached_entry.get("location") == location
+            and isinstance(cached_entry.get("days"), dict)
+            and date_str in cached_entry["days"]
+        )
+
+        # Fast path: serve from local cache without network/disk .ics fetch
+        if not force_refresh and cache_matches and cached_entry is not None:
+            items.extend(_normalize_cached_items(cached_entry["days"][date_str]))
+            meta["from_cache"] = True
+            ts = cached_entry.get("updated_at")
+            if ts and (meta["cached_at"] is None or str(ts) < str(meta["cached_at"])):
+                meta["cached_at"] = str(ts)
+            continue
+
         try:
             raw = fetch_ics_bytes(location, base_dir=base_dir)
-            events = parse_events_for_date(raw, source_id, source_name, d)
-            items.extend(events)
+            dates_to_parse = list(window_dates)
+            if date_str not in window_strs:
+                dates_to_parse.append(d)
+            parsed_map = parse_events_for_dates(raw, source_id, source_name, dates_to_parse)
+            items.extend(parsed_map.get(date_str, []))
+
+            if cache_path is not None:
+                now_str = datetime.now().strftime("%m-%d %H:%M")
+                cache_sources[source_id] = {
+                    "location": location,
+                    "updated_at": now_str,
+                    "days": {k: parsed_map[k] for k in window_strs if k in parsed_map},
+                }
+                cache_dirty = True
+                meta["cached_at"] = now_str
         except Exception as exc:
-            errors.append(f"{source_name}: {exc}")
+            if cache_matches and cached_entry is not None:
+                items.extend(_normalize_cached_items(cached_entry["days"][date_str]))
+                meta["offline_fallback"] = True
+                ts = cached_entry.get("updated_at")
+                if ts and (meta["cached_at"] is None or str(ts) < str(meta["cached_at"])):
+                    meta["cached_at"] = str(ts)
+            else:
+                errors.append(f"{source_name}: {exc}")
+
+    if cache_path is not None:
+        stale_ids = [sid for sid in list(cache_sources.keys()) if sid not in all_source_ids]
+        for sid in stale_ids:
+            del cache_sources[sid]
+            cache_dirty = True
+        if cache_dirty:
+            save_cache(cache, cache_path)
 
     for task in state.get("custom_tasks", []):
         is_daily = bool(task.get("is_daily", False))
@@ -381,8 +512,29 @@ def sync_today_items(
         ts = day_checkins.get(item["key"])
         item["checked"] = ts is not None
         item["checked_at"] = ts
-    items.sort(key=lambda x: (1 if x["checked"] else 0, x["sort_key"]))
+    items.sort(key=lambda x: (1 if x["checked"] else 0, tuple(x["sort_key"])))
 
+    return items, errors, meta
+
+
+def sync_today_items(
+    state: dict[str, Any],
+    target_date: date | None = None,
+    base_dir: str = APP_DIR,
+    *,
+    cache_path: str | None = None,
+    force_refresh: bool = True,
+    lookahead_days: int = CACHE_LOOKAHEAD_DAYS,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Aggregate enabled .ics calendar events and custom tasks for target_date."""
+    items, errors, _meta = sync_items_with_meta(
+        state,
+        target_date=target_date,
+        base_dir=base_dir,
+        cache_path=cache_path,
+        force_refresh=force_refresh,
+        lookahead_days=lookahead_days,
+    )
     return items, errors
 
 

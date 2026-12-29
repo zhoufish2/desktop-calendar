@@ -1,4 +1,5 @@
 state.json
+ics_cache.json
 *.ics
 *.exe
 *.spec

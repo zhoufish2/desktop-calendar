@@ -523,6 +523,9 @@ class CheckinWidgetApp:
         headless_test: bool = False,
     ) -> None:
         self.state_path = state_path
+        self.cache_path = os.path.join(
+            os.path.dirname(os.path.abspath(self.state_path)), "ics_cache.json"
+        )
         self.base_dir = base_dir
         self.headless_test = headless_test
 
@@ -534,7 +537,8 @@ class CheckinWidgetApp:
         self.errors: list[str] = []
         self.syncing = False
         self._pending_resync = False
-        self._sync_queue: queue.Queue[tuple[date, list[dict[str, Any]], list[str]]] = queue.Queue()
+        self._pending_force = False
+        self._sync_queue: queue.Queue[tuple[date, list[dict[str, Any]], list[str], dict[str, Any]]] = queue.Queue()
         self._sources_dialog: SourcesDialog | None = None
         self._tray: pystray.Icon | None = None
         self._visible = True
@@ -835,6 +839,8 @@ class CheckinWidgetApp:
         )
         title_lbl.pack(side="left")
         self._bind_drag(title_lbl)
+        title_lbl.bind("<Double-Button-1>", self._on_title_double_click)
+        self.title_lbl = title_lbl
 
         btn_bar = tk.Frame(header, bg=BG)
         btn_bar.pack(side="right")
@@ -1134,7 +1140,7 @@ class CheckinWidgetApp:
         )
         self.add_entry.delete(0, "end")
         self.add_entry.configure(fg=TEXT)
-        self.sync_now(background=False)
+        self.sync_now(background=False, force_refresh=False)
 
     def _update_date_label(self) -> None:
         today = date.today()
@@ -1165,12 +1171,12 @@ class CheckinWidgetApp:
     def change_date(self, delta_days: int) -> None:
         self.current_date = self.current_date + timedelta(days=delta_days)
         self._update_date_label()
-        self.sync_now(background=not self.headless_test)
+        self.sync_now(background=not self.headless_test, force_refresh=False)
 
     def go_today(self) -> None:
         self.current_date = date.today()
         self._update_date_label()
-        self.sync_now(background=not self.headless_test)
+        self.sync_now(background=not self.headless_test, force_refresh=False)
 
     def _apply_mode(self, save: bool = True) -> None:
         if self.collapsed:
@@ -1286,21 +1292,29 @@ class CheckinWidgetApp:
             return
         self._sources_dialog = SourcesDialog(self)
 
-    def sync_now(self, background: bool = True) -> None:
+    def sync_now(self, background: bool = True, force_refresh: bool = True) -> None:
         target_d = self.current_date
         if not background:
-            items, errors = cs.sync_today_items(
-                self.state, target_date=target_d, base_dir=self.base_dir
+            items, errors, meta = cs.sync_items_with_meta(
+                self.state,
+                target_date=target_d,
+                base_dir=self.base_dir,
+                cache_path=self.cache_path,
+                force_refresh=force_refresh,
             )
-            self._apply_sync_result(target_d, items, errors)
+            self._apply_sync_result(target_d, items, errors, meta)
             return
 
         if self.syncing:
             self._pending_resync = True
+            self._pending_force = self._pending_force or force_refresh
             return
         self.syncing = True
         self._pending_resync = False
-        self.sync_status_lbl.configure(text="同步中...", fg=ACCENT)
+        self._pending_force = False
+        self.sync_status_lbl.configure(
+            text="同步中..." if force_refresh else "加载中...", fg=ACCENT
+        )
         state_snapshot = {
             "sources": [dict(s) for s in self.state.get("sources", [])],
             "custom_tasks": [dict(t) for t in self.state.get("custom_tasks", [])],
@@ -1308,33 +1322,40 @@ class CheckinWidgetApp:
         }
 
         def worker() -> None:
-            items, errors = cs.sync_today_items(
-                state_snapshot, target_date=target_d, base_dir=self.base_dir
+            items, errors, meta = cs.sync_items_with_meta(
+                state_snapshot,
+                target_date=target_d,
+                base_dir=self.base_dir,
+                cache_path=self.cache_path,
+                force_refresh=force_refresh,
             )
-            self._sync_queue.put((target_d, items, errors))
+            self._sync_queue.put((target_d, items, errors, meta))
 
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(100, self._poll_sync_queue)
 
     def _poll_sync_queue(self) -> None:
         try:
-            target_d, items, errors = self._sync_queue.get_nowait()
+            target_d, items, errors, meta = self._sync_queue.get_nowait()
         except queue.Empty:
             if self.syncing:
                 self.root.after(100, self._poll_sync_queue)
             return
         self.syncing = False
         if self._pending_resync or target_d != self.current_date:
+            next_force = self._pending_force
             self._pending_resync = False
-            self.sync_now(background=True)
+            self._pending_force = False
+            self.sync_now(background=True, force_refresh=next_force)
             return
-        self._apply_sync_result(target_d, items, errors)
+        self._apply_sync_result(target_d, items, errors, meta)
 
     def _apply_sync_result(
         self,
         target_d: date,
         items: list[dict[str, Any]],
         errors: list[str],
+        meta: dict[str, Any] | None = None,
     ) -> None:
         # Re-read live checkins so clicks made during network sync are never overwritten
         day_map = self.state.get("checkins", {}).get(target_d.isoformat(), {})
@@ -1342,17 +1363,28 @@ class CheckinWidgetApp:
             ts = day_map.get(item["key"])
             item["checked"] = ts is not None
             item["checked_at"] = ts
-        items.sort(key=lambda x: (1 if x.get("checked") else 0, x["sort_key"]))
+        items.sort(key=lambda x: (1 if x.get("checked") else 0, tuple(x["sort_key"])))
 
         self.items = items
         self.errors = errors
+        info = meta or {}
         self._update_date_label()
         if errors:
             self.sync_status_lbl.configure(text="部分同步失败", fg=DANGER)
             self.error_lbl.configure(text="⚠ " + "；".join(errors))
             self.error_banner.pack(fill="x", padx=12, pady=(0, 6), before=self.list_wrap)
+        elif info.get("offline_fallback"):
+            ts_lbl = info.get("cached_at") or "本地"
+            self.sync_status_lbl.configure(text=f"离线缓存 ({ts_lbl})", fg="#F5A623")
+            self.error_banner.pack_forget()
+        elif info.get("from_cache"):
+            ts_lbl = info.get("cached_at") or ""
+            self.sync_status_lbl.configure(
+                text=f"已缓存 ({ts_lbl})" if ts_lbl else "已缓存", fg=MUTED
+            )
+            self.error_banner.pack_forget()
         else:
-            self.sync_status_lbl.configure(text="已同步", fg=MUTED)
+            self.sync_status_lbl.configure(text="已同步 (含后3天缓存)", fg=MUTED)
             self.error_banner.pack_forget()
         self._render_items()
         self._render_summary()
@@ -1621,6 +1653,11 @@ class CheckinWidgetApp:
         if not self._visible:
             self.show_from_tray()
         self.open_sources_dialog()
+
+    def _on_title_double_click(self, _event: tk.Event | None = None) -> str:
+        self._dragging = False
+        self.hide_to_tray()
+        return "break"
 
     def hide_to_tray(self) -> None:
         self._save_geometry()

@@ -224,6 +224,13 @@ def test_state_and_gui_smoke() -> None:
         assert btn_bottom <= dlg_h, f"刷新频率 row clipped: {btn_bottom} > {dlg_h}"
         dlg._close()
 
+        # Double-clicking "日程打卡" title hides to system tray
+        assert gui_reloaded._visible is True
+        gui_reloaded._on_title_double_click(None)
+        assert gui_reloaded._visible is False
+        gui_reloaded.show_from_tray()
+        assert gui_reloaded._visible is True
+
         gui_reloaded.quit_app()
 
 
@@ -252,9 +259,84 @@ def test_autostart_helper() -> None:
             cs.set_autostart(False, reg_name=test_reg, legacy_lnk=fake_lnk)
 
 
+def test_offline_3day_cache() -> None:
+    today = date.today()
+    with tempfile.TemporaryDirectory() as tmp:
+        ics_path = os.path.join(tmp, "feed.ics")
+        cache_path = os.path.join(tmp, "ics_cache.json")
+        blocks = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Test//Cache//EN",
+            "BEGIN:VEVENT",
+            "UID:daily-cache-habit",
+            f"DTSTART;VALUE=DATE:{(today - timedelta(days=1)).strftime('%Y%m%d')}",
+            "RRULE:FREQ=DAILY",
+            "SUMMARY:每日缓存打卡",
+            "END:VEVENT",
+        ]
+        for offset in range(4):
+            d = (today + timedelta(days=offset)).strftime("%Y%m%d")
+            blocks += [
+                "BEGIN:VEVENT",
+                f"UID:evt-d{offset}",
+                f"DTSTART;VALUE=DATE:{d}",
+                f"SUMMARY:第{offset}天日程",
+                "END:VEVENT",
+            ]
+        blocks.append("END:VCALENDAR")
+        with open(ics_path, "w", encoding="utf-8", newline="") as f:
+            f.write("\r\n".join(blocks) + "\r\n")
+
+        state = {
+            "sources": [{"id": "c1", "name": "在线日历", "location": ics_path, "enabled": True}],
+            "custom_tasks": [{"id": "t1", "title": "本地习惯", "is_daily": True, "created_date": today.isoformat()}],
+            "checkins": {},
+            "ui": {},
+        }
+
+        # 1. Online sync caches today..today+3
+        items0, errs0, meta0 = cs.sync_items_with_meta(
+            state, target_date=today, base_dir=tmp, cache_path=cache_path, force_refresh=True
+        )
+        assert not errs0, errs0
+        assert meta0["from_cache"] is False and meta0["offline_fallback"] is False
+        assert "第0天日程" in [i["title"] for i in items0]
+        assert os.path.isfile(cache_path)
+
+        # 2. Simulate complete offline / unreachable source by deleting the .ics file
+        os.remove(ics_path)
+
+        # 3. Switching across today+1..today+3 reads directly from cache (no error, tuple sort safe)
+        for offset in (1, 2, 3):
+            target = today + timedelta(days=offset)
+            items_d, errs_d, meta_d = cs.sync_items_with_meta(
+                state, target_date=target, base_dir=tmp, cache_path=cache_path, force_refresh=False
+            )
+            assert not errs_d, errs_d
+            assert meta_d["from_cache"] is True
+            titles = [i["title"] for i in items_d]
+            assert f"第{offset}天日程" in titles, titles
+            assert "每日缓存打卡" in titles, titles
+            assert "本地习惯" in titles, titles
+
+        # 4. Forced refresh while offline gracefully falls back to cache
+        items_fb, errs_fb, meta_fb = cs.sync_items_with_meta(
+            state,
+            target_date=today + timedelta(days=2),
+            base_dir=tmp,
+            cache_path=cache_path,
+            force_refresh=True,
+        )
+        assert not errs_fb, errs_fb
+        assert meta_fb["offline_fallback"] is True
+        assert "第2天日程" in [i["title"] for i in items_fb]
+
+
 if __name__ == "__main__":
     test_normalize_url()
     test_parse_events_for_date()
     test_state_and_gui_smoke()
     test_autostart_helper()
+    test_offline_3day_cache()
     print("ALL TESTS PASSED")
